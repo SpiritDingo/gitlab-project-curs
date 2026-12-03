@@ -1246,3 +1246,439 @@ all:
 ```
 
 Файл готов к ansible-playbook -i hosts.yml … — оба формата равнозначны для Ansible, а в GUI структуру удобно править визуально.
+
+____
+____
+____
+
+Полный Docker-проект
+
+Структура:
+
+```
+ansible-inventory-builder/
+├── app/
+│   └── inventory_builder.py      ← из предыдущего ответа + микро-патч (ниже)
+├── data/                         ← монтируется, здесь .json проекты
+│   └── .gitkeep
+├── output/                       ← монтируется, здесь hosts.yml
+│   └── .gitkeep
+├── Dockerfile
+├── docker-compose.yml            ← VNC-режим (по умолчанию, для всех ОС)
+├── docker-compose.x11.yml        ← X11-режим (Linux, нативное окно)
+├── entrypoint.sh
+├── requirements.txt
+├── .dockerignore
+└── README.md
+```
+
+GUI в контейнере работает через Xvfb + x11vnc + noVNC — открывается по адресу http://localhost:6080/vnc.html в любом браузере (включая Windows/macOS/headless-сервер). Опционально есть X11-режим для нативного окна на Linux.
+
+---
+
+Небольшой патч для app/inventory_builder.py
+
+Возьмите файл из предыдущего ответа и примените 4 правки, чтобы файловые диалоги открывались сразу в /data и /output:
+
+1. В начале файла добавьте os:
+
+```python
+import os
+import json
+import tkinter as tk
+# ... остальные импорты
+```
+
+2. Сразу после констант (KIND_NAMES = ...) добавьте helper:
+
+```python
+def _initial_dir(env_name):
+    d = os.environ.get(env_name, "").strip()
+    return d if d and os.path.isdir(d) else None
+```
+
+3. В методе export_yaml() — добавьте initialdir:
+
+```python
+path = filedialog.asksaveasfilename(
+    defaultextension=".yml", initialfile="hosts.yml",
+    initialdir=_initial_dir("EXPORT_DIR"),          # ← добавить
+    filetypes=[("YAML", "*.yml *.yaml"), ("Все файлы", "*.*")])
+```
+
+4. В save_file_as(), open_file() и import_inventory() — по аналогии:
+
+```python
+# save_file_as()
+path = filedialog.asksaveasfilename(
+    defaultextension=".json",
+    initialdir=_initial_dir("PROJECTS_DIR"),        # ← добавить
+    filetypes=[("Inventory JSON", "*.json"), ("Все файлы", "*.*")])
+
+# open_file()
+path = filedialog.askopenfilename(
+    initialdir=_initial_dir("PROJECTS_DIR"),        # ← добавить
+    filetypes=[("Inventory JSON", "*.json"), ("Все файлы", "*.*")])
+
+# import_inventory()
+path = filedialog.askopenfilename(
+    title="Импорт Ansible инвентаря",
+    initialdir=_initial_dir("IMPORT_DIR") or _initial_dir("EXPORT_DIR"),  # ← добавить
+    filetypes=[
+        ("Ansible inventory", "*.yml *.yaml *.json *.ini *.cfg *.hosts hosts"),
+        ("YAML / JSON",       "*.yml *.yaml *.json"),
+        ("INI / hosts",       "*.ini *.cfg *.hosts hosts"),
+        ("Все файлы",         "*.*")])
+```
+
+Больше ничего в приложении менять не нужно.
+
+---
+
+Dockerfile
+
+```dockerfile
+FROM ubuntu:22.04
+
+ENV DEBIAN_FRONTEND=noninteractive \
+    DISPLAY=:1 \
+    RESOLUTION=1400x900x24 \
+    PYTHONUNBUFFERED=1 \
+    PIP_NO_CACHE_DIR=1
+
+# Базовый Python, Tk, виртуальный дисплей, VNC, noVNC, WM
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3 \
+        python3-pip \
+        python3-tk \
+        xvfb \
+        x11vnc \
+        novnc \
+        websockify \
+        fluxbox \
+        x11-utils \
+        ca-certificates \
+        tini \
+    && rm -rf /var/lib/apt/lists/*
+
+# Зависимости Python
+RUN pip3 install --no-cache-dir pyyaml==6.0.2
+
+WORKDIR /app
+
+COPY app/ /app/app/
+COPY entrypoint.sh /app/entrypoint.sh
+RUN chmod +x /app/entrypoint.sh
+
+# Непривилегированный пользователь
+RUN useradd -m -u 1000 -s /bin/bash appuser \
+    && mkdir -p /data /output \
+    && chown -R appuser:appuser /app /data /output
+
+USER appuser
+WORKDIR /home/appuser
+
+EXPOSE 6080
+
+# tini как PID 1 — корректная обработка сигналов и зомби
+ENTRYPOINT ["/usr/bin/tini", "--", "/app/entrypoint.sh"]
+```
+
+Почему Ubuntu, а не python:3.11-slim? В slim-образе Python собран в /usr/local без tkinter, и apt install python3-tk кладёт модуль в системный Python — _tkinter не найдётся. Ubuntu 22.04 с системным Python 3.10 даёт рабочий Tkinter «из коробки».
+
+---
+
+docker-compose.yml (VNC-режим, по умолчанию)
+
+```yaml
+services:
+  inventory-builder:
+    build: .
+    image: ansible-inventory-builder:latest
+    container_name: ansible-inventory-builder
+
+    ports:
+      - "6080:6080"          # noVNC (веб-интерфейс)
+
+    environment:
+      RESOLUTION: "1400x900x24"
+      PROJECTS_DIR: "/data"
+      EXPORT_DIR:   "/output"
+      IMPORT_DIR:   "/output"
+
+    # Позволяет избежать проблем с правами на смонтированных каталогах.
+    # По умолчанию — UID/GID текущего пользователя хоста:
+    user: "${UID:-1000}:${GID:-1000}"
+
+    volumes:
+      - ./data:/data
+      - ./output:/output
+
+    restart: unless-stopped
+
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/6080' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+```
+
+Запуск:
+
+```bash
+mkdir -p data output
+UID=$(id -u) GID=$(id -g) docker compose up --build -d
+```
+
+Открыть: http://localhost:6080/vnc.html → кнопка Connect.
+
+---
+
+docker-compose.x11.yml (нативное окно, только Linux)
+
+```yaml
+services:
+  inventory-builder-x11:
+    build: .
+    image: ansible-inventory-builder:latest
+    container_name: ansible-inventory-builder-x11
+
+    environment:
+      DISPLAY_MODE: "x11"
+      DISPLAY: "${DISPLAY}"
+      PROJECTS_DIR: "/data"
+      EXPORT_DIR:   "/output"
+      IMPORT_DIR:   "/output"
+
+    user: "${UID:-1000}:${GID:-1000}"
+
+    volumes:
+      - /tmp/.X11-unix:/tmp/.X11-unix:rw
+      - ./data:/data
+      - ./output:/output
+
+    # Нужно для корректной работы X11 на некоторых системах
+    network_mode: host
+
+    restart: "no"
+```
+
+Запуск (сначала разрешаем контейнеру доступ к X-серверу):
+
+```bash
+xhost +local:docker
+UID=$(id -u) GID=$(id -g) docker compose -f docker-compose.x11.yml up --build
+```
+
+После — окно приложения откроется прямо на рабочем столе. Отозвать доступ:
+
+```bash
+xhost -local:docker
+```
+
+---
+
+entrypoint.sh
+
+```bash
+#!/bin/bash
+# Точка входа контейнера.
+# Режимы:
+#   DISPLAY_MODE=vnc  (по умолчанию) — Xvfb + x11vnc + noVNC на :6080
+#   DISPLAY_MODE=x11                — прямое подключение к X-серверу хоста
+
+set -e
+
+MODE="${DISPLAY_MODE:-vnc}"
+RESOLUTION="${RESOLUTION:-1400x900x24}"
+
+# На случай запуска с произвольным UID — HOME может быть недоступен
+export HOME="${HOME:-/tmp}"
+[ -w "$HOME" ] || export HOME=/tmp
+
+# ----------------------------- X11-режим -----------------------------
+if [ "$MODE" = "x11" ]; then
+    echo "=== X11 forwarding mode (DISPLAY=$DISPLAY) ==="
+    exec python3 /app/app/inventory_builder.py
+fi
+
+# ------------------------------ VNC-режим ----------------------------
+echo "=== Xvfb :1 (${RESOLUTION}) ==="
+Xvfb :1 -screen 0 "${RESOLUTION}" -nolisten tcp &
+XVFB_PID=$!
+sleep 1
+
+echo "=== fluxbox (window manager) ==="
+fluxbox >/tmp/fluxbox.log 2>&1 &
+sleep 0.5
+
+echo "=== x11vnc :5900 (localhost only) ==="
+x11vnc -display :1 -forever -shared -nopw -localhost -rfbport 5900 \
+       -o /tmp/x11vnc.log &
+sleep 1
+
+echo "=== noVNC/websockify :6080 ==="
+websockify --web=/usr/share/novnc/ 6080 localhost:5900 \
+           >/tmp/websockify.log 2>&1 &
+sleep 1
+
+cat <<EOF
+
+╔══════════════════════════════════════════════════╗
+║  Ansible Inventory Builder запущен               ║
+║                                                  ║
+║  Откройте в браузере:                            ║
+║     http://localhost:6080/vnc.html               ║
+║                                                  ║
+║  Рабочие каталоги внутри контейнера:             ║
+║     /data    — проекты (.json)                   ║
+║     /output  — hosts.yml                         ║
+╚══════════════════════════════════════════════════╝
+
+EOF
+
+# Запуск самого GUI-приложения
+DISPLAY=:1 exec python3 /app/app/inventory_builder.py
+```
+
+Файл должен быть исполняемым (chmod +x entrypoint.sh — уже сделано в Dockerfile через RUN chmod).
+
+---
+
+requirements.txt
+
+```txt
+pyyaml==6.0.2
+```
+
+---
+
+.dockerignore
+
+```
+.git
+.gitignore
+__pycache__/
+*.pyc
+*.pyo
+data/
+output/
+*.json
+*.yml
+*.yaml
+README.md
+docker-compose*.yml
+```
+
+data/ и output/ в .dockerignore, потому что они монтируются volume'ами — в образ их копировать не нужно.
+
+---
+
+README.md
+
+```markdown
+# Ansible Inventory Builder (Docker)
+
+GUI для создания и редактирования `hosts.yml` для Ansible.
+Иерархия: **проект → стенд → кластер/группа → сервер**, переменные
+на любом уровне, импорт YAML/INI, экспорт YAML, сохранение в JSON.
+
+## Быстрый старт (VNC, работает везде)
+
+```bash
+mkdir -p data output
+UID=$(id -u) GID=$(id -g) docker compose up --build -d
+```
+
+Откройте **http://localhost:6080/vnc.html**, нажмите **Connect**.
+
+Логи:
+
+```bash
+docker compose logs -f
+```
+
+Остановка:
+
+```bash
+docker compose down
+```
+
+## Каталоги
+
+| Хост         | В контейнере | Назначение                        |
+|--------------|--------------|-----------------------------------|
+| `./data`     | `/data`      | Проекты (`*.json`)                |
+| `./output`   | `/output`    | Экспортированные `hosts.yml`      |
+
+В файловых диалогах приложения сразу открывается соответствующий каталог.
+
+## X11-режим (Linux, нативное окно)
+
+```bash
+xhost +local:docker
+UID=$(id -u) GID=$(id -g) docker compose -f docker-compose.x11.yml up --build
+xhost -local:docker
+```
+
+## Переменные окружения
+
+| Переменная       | По умолчанию     | Описание                            |
+|------------------|------------------|-------------------------------------|
+| `DISPLAY_MODE`   | `vnc`            | `vnc` или `x11`                     |
+| `RESOLUTION`     | `1400x900x24`    | Разрешение виртуального дисплея     |
+| `PROJECTS_DIR`   | `/data`          | Дефолтный каталог для `*.json`      |
+| `EXPORT_DIR`     | `/output`        | Дефолтный каталог для `hosts.yml`   |
+| `IMPORT_DIR`     | `/output`        | Дефолтный каталог для импорта       |
+
+## Права на файлы
+
+Контейнер запускается под UID/GID текущего пользователя (через
+`UID=$(id -u) GID=$(id -g) docker compose up`), поэтому файлы в `./data`
+и `./output` будут принадлежать вам, а не root.
+
+Если UID хоста != 1000, всё равно передавайте `UID`/`GID` в `docker compose` —
+это уже предусмотрено в `docker-compose.yml`.
+
+## Импорт / экспорт
+
+- **Импорт**: меню *Файл → Импорт инвентаря* — принимает `hosts.yml`,
+  `hosts` (INI), JSON. Формат определяется автоматически.
+- **Экспорт**: меню *Файл → Экспорт hosts.yml* или кнопка на панели.
+
+## Структура проекта
+
+```
+.
+├── app/inventory_builder.py   # GUI-приложение
+├── data/                      # проекты (volume)
+├── output/                    # hosts.yml (volume)
+├── Dockerfile
+├── docker-compose.yml
+├── docker-compose.x11.yml
+├── entrypoint.sh
+└── requirements.txt
+```
+```
+
+---
+
+Проверка после сборки
+
+```bash
+# 1. Собрать и запустить
+UID=$(id -u) GID=$(id -g) docker compose up --build -d
+
+# 2. Логи (там будет URL)
+docker compose logs -f
+
+# 3. Открыть http://localhost:6080/vnc.html → Connect
+# 4. Создать проект, нажать «Экспорт hosts.yml» — файл появится в ./output/hosts.yml
+# 5. Проверить на хосте:
+cat output/hosts.yml
+
+# 6. Импорт: тот же файл через «Файл → Импорт инвентаря» — дерево восстановится
+```
+
+Если браузер не открывается — проверьте, что порт не занят: ss -tlnp | grep 6080. Если занят, измените в docker-compose.yml на "16080:6080" и открывайте http://localhost:16080/vnc.html.
