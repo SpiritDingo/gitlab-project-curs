@@ -1682,3 +1682,415 @@ cat output/hosts.yml
 ```
 
 Если браузер не открывается — проверьте, что порт не занят: ss -tlnp | grep 6080. Если занят, измените в docker-compose.yml на "16080:6080" и открывайте http://localhost:16080/vnc.html.
+
+______
+______
+______
+______
+______
+
+Добавляем nginx перед noVNC
+
+Архитектура
+
+```
+Браузер → nginx:80 → websockify:6080 → x11vnc:5900 → Xvfb → GUI
+          ↑
+          публикуем на 6080 (та же ссылка, что и раньше)
+```
+
+Что получаем:
+
+· HTTP Basic Auth (включается двумя переменными в .env)
+· Gzip для статики noVNC
+· Корректный WebSocket-upgrade с длинными таймаутами
+· proxy_buffering off — обязательно для плавного VNC
+· /healthz для healthcheck в compose
+· Редирект / → /vnc.html
+· inventory-builder больше не торчит наружу — только через nginx
+
+Итоговая структура
+
+```
+ansible-inventory-builder/
+├── app/inventory_builder.py          ← без изменений
+├── nginx/                            ← НОВОЕ
+│   ├── Dockerfile
+│   ├── templates/
+│   │   └── default.conf.template
+│   └── docker-entrypoint.d/
+│       └── 10-gen-auth.sh
+├── data/.gitkeep
+├── output/.gitkeep
+├── Dockerfile
+├── docker-compose.yml                ← обновлён
+├── docker-compose.x11.yml            ← без изменений (X11 напрямую, nginx не нужен)
+├── entrypoint.sh                     ← обновлён (текст-баннер)
+├── requirements.txt
+├── .dockerignore                     ← обновлён
+├── .env.example                      ← НОВОЕ
+└── README.md                         ← обновлён
+```
+
+---
+
+nginx/Dockerfile
+
+```dockerfile
+FROM nginx:1.27-alpine
+
+# Скрипт генерации .htpasswd — запускается штатным entrypoint'ом nginx
+# ДО этапа envsubst (штатный порядок: /docker-entrypoint.d/*.sh → envsubst)
+COPY docker-entrypoint.d/10-gen-auth.sh /docker-entrypoint.d/10-gen-auth.sh
+RUN chmod +x /docker-entrypoint.d/10-gen-auth.sh
+
+# Конфиг-шаблон → nginx сам подставит переменные в /etc/nginx/conf.d/default.conf
+COPY templates/default.conf.template /etc/nginx/templates/default.conf.template
+
+# Удаляем дефолтный server, чтобы не было конфликта listen 80
+RUN rm -f /etc/nginx/conf.d/default.conf
+
+EXPOSE 80
+```
+
+Официальный образ nginx:alpine сам прогоняет envsubst над /etc/nginx/templates/*.template → /etc/nginx/conf.d/*.conf. Нам не нужен кастомный entrypoint.
+
+---
+
+nginx/docker-entrypoint.d/10-gen-auth.sh
+
+```bash
+#!/bin/sh
+set -e
+
+# Если заданы BASIC_AUTH_USER и BASIC_AUTH_PASSWORD — включаем Basic Auth.
+# Иначе — выключаем. Результат экспортируется как AUTH_BASIC_LINE,
+# который подставится в шаблон через envsubst.
+
+if [ -n "${BASIC_AUTH_USER:-}" ] && [ -n "${BASIC_AUTH_PASSWORD:-}" ]; then
+    echo "[auth] Basic auth ON for user '${BASIC_AUTH_USER}'"
+    HASH="$(openssl passwd -apr1 "${BASIC_AUTH_PASSWORD}")"
+    printf '%s:%s\n' "${BASIC_AUTH_USER}" "${HASH}" > /etc/nginx/.htpasswd
+    chmod 640 /etc/nginx/.htpasswd
+    export AUTH_BASIC_LINE='auth_basic "Ansible Inventory"; auth_basic_user_file /etc/nginx/.htpasswd;'
+else
+    echo "[auth] Basic auth OFF"
+    export AUTH_BASIC_LINE='auth_basic off;'
+fi
+```
+
+---
+
+nginx/templates/default.conf.template
+
+```nginx
+# Upstream — websockify/noVNC в контейнере inventory-builder
+upstream novnc_backend {
+    server inventory-builder:6080;
+    keepalive 32;
+}
+
+# WebSocket upgrade (на уровне http-контекста, т.е. в этом файле)
+map $http_upgrade $connection_upgrade {
+    default upgrade;
+    ''      close;
+}
+
+server {
+    listen 80;
+    server_name _;
+
+    # --- Gzip для статики noVNC ---
+    gzip on;
+    gzip_types text/plain text/css application/javascript application/json
+               application/xml image/svg+xml;
+    gzip_min_length 1024;
+
+    # --- Basic Auth (подставляется из AUTH_BASIC_LINE) ---
+    ${AUTH_BASIC_LINE}
+
+    # --- Health-check для docker-compose (без авторизации) ---
+    location = /healthz {
+        auth_basic off;
+        access_log off;
+        return 200 "ok\n";
+    }
+
+    # --- Удобный редирект на страницу noVNC ---
+    location = / {
+        return 302 /vnc.html;
+    }
+
+    # --- Проксирование websockify/noVNC ---
+    location / {
+        proxy_pass http://novnc_backend;
+        proxy_http_version 1.1;
+
+        # WebSocket upgrade
+        proxy_set_header Upgrade    $http_upgrade;
+        proxy_set_header Connection $connection_upgrade;
+
+        proxy_set_header Host              $host;
+        proxy_set_header X-Real-IP         $remote_addr;
+        proxy_set_header X-Forwarded-For   $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Proto $scheme;
+
+        # Долгие таймауты для VNC-сессии через WebSocket
+        proxy_read_timeout    7d;
+        proxy_send_timeout    7d;
+        proxy_connect_timeout 10s;
+
+        # Критично для интерактивных WebSocket-сессий
+        proxy_buffering         off;
+        proxy_request_buffering off;
+
+        client_max_body_size 10m;
+    }
+}
+```
+
+envsubst из образа подставляет только переменные окружения контейнера. nginx-переменные ($host, $http_upgrade, $connection_upgrade, $remote_addr, $scheme) в env нет — они остаются нетронутыми и интерпретируются уже самим nginx.
+
+---
+
+docker-compose.yml (обновлённый)
+
+```yaml
+services:
+  inventory-builder:
+    build: .
+    image: ansible-inventory-builder:latest
+    container_name: ansible-inventory-builder
+
+    # Порт НЕ публикуем на хост — только внутри сети
+    expose:
+      - "6080"
+
+    environment:
+      RESOLUTION:   "1400x900x24"
+      PROJECTS_DIR: "/data"
+      EXPORT_DIR:   "/output"
+      IMPORT_DIR:   "/output"
+
+    user: "${UID:-1000}:${GID:-1000}"
+
+    volumes:
+      - ./data:/data
+      - ./output:/output
+
+    networks:
+      - inventory-net
+
+    restart: unless-stopped
+
+    healthcheck:
+      test: ["CMD-SHELL", "bash -c '</dev/tcp/127.0.0.1/6080' || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+  nginx:
+    build:
+      context: ./nginx
+    image: ansible-inventory-builder-nginx:latest
+    container_name: ansible-inventory-builder-nginx
+
+    ports:
+      - "6080:80"                 # та же ссылка, что и в первой версии
+
+    environment:
+      BASIC_AUTH_USER:     "${BASIC_AUTH_USER:-}"
+      BASIC_AUTH_PASSWORD: "${BASIC_AUTH_PASSWORD:-}"
+
+    networks:
+      - inventory-net
+
+    depends_on:
+      inventory-builder:
+        condition: service_healthy
+
+    restart: unless-stopped
+
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+networks:
+  inventory-net:
+    driver: bridge
+```
+
+---
+
+.env.example (новый)
+
+```bash
+# --- UID/GID (чтобы файлы в ./data и ./output принадлежали вам) ---
+UID=1000
+GID=1000
+
+# --- HTTP Basic Auth ---
+# Оставьте оба пустыми — авторизация выключена.
+# Заполните оба — nginx будет спрашивать логин/пароль перед noVNC.
+BASIC_AUTH_USER=
+BASIC_AUTH_PASSWORD=
+```
+
+Скопируйте в .env и при необходимости отредактируйте:
+
+```bash
+cp .env.example .env
+# (по желанию) включить Basic Auth:
+# sed -i 's/^BASIC_AUTH_USER=.*/BASIC_AUTH_USER=admin/' .env
+# sed -i 's/^BASIC_AUTH_PASSWORD=.*/BASIC_AUTH_PASSWORD=s3cret/' .env
+```
+
+---
+
+entrypoint.sh — обновлённый баннер
+
+```bash
+#!/bin/bash
+# Точка входа контейнера.
+#   DISPLAY_MODE=vnc  (по умолчанию) — Xvfb + x11vnc + noVNC на :6080
+#   DISPLAY_MODE=x11                 — прямое подключение к X-серверу хоста
+
+set -e
+
+MODE="${DISPLAY_MODE:-vnc}"
+RESOLUTION="${RESOLUTION:-1400x900x24}"
+
+export HOME="${HOME:-/tmp}"
+[ -w "$HOME" ] || export HOME=/tmp
+
+if [ "$MODE" = "x11" ]; then
+    echo "=== X11 forwarding mode (DISPLAY=$DISPLAY) ==="
+    exec python3 /app/app/inventory_builder.py
+fi
+
+echo "=== Xvfb :1 (${RESOLUTION}) ==="
+Xvfb :1 -screen 0 "${RESOLUTION}" -nolisten tcp &
+sleep 1
+
+echo "=== fluxbox ==="
+fluxbox >/tmp/fluxbox.log 2>&1 &
+sleep 0.5
+
+echo "=== x11vnc :5900 (localhost only) ==="
+x11vnc -display :1 -forever -shared -nopw -localhost -rfbport 5900 \
+       -o /tmp/x11vnc.log &
+sleep 1
+
+echo "=== websockify/noVNC :6080 (internal) ==="
+websockify --web=/usr/share/novnc/ 6080 localhost:5900 \
+           >/tmp/websockify.log 2>&1 &
+sleep 1
+
+cat <<EOF
+
+╔══════════════════════════════════════════════════════════╗
+║  Ansible Inventory Builder запущен                       ║
+║                                                          ║
+║  Открыть (через nginx):                                  ║
+║     http://localhost:6080/vnc.html                       ║
+║                                                          ║
+║  Внутри сети: inventory-builder:6080 (websockify)        ║
+║                                                          ║
+║  Каталоги:                                               ║
+║     /data    — проекты (.json)                           ║
+║     /output  — hosts.yml                                 ║
+╚══════════════════════════════════════════════════════════╝
+
+EOF
+
+DISPLAY=:1 exec python3 /app/app/inventory_builder.py
+```
+
+---
+
+.dockerignore (обновлённый)
+
+```
+.git
+.gitignore
+__pycache__/
+*.pyc
+*.pyo
+data/
+output/
+nginx/
+.env
+.env.example
+*.yml
+*.yaml
+*.md
+```
+
+nginx/ исключён из контекста сборки app-образа — он собирается отдельно со своим контекстом ./nginx.
+
+---
+
+Запуск
+
+```bash
+# 1. Подготовка
+mkdir -p data output
+cp .env.example .env
+# (опционально) включить basic auth в .env
+
+# 2. Сборка и запуск (docker compose сам прочитает .env)
+docker compose up --build -d
+
+# 3. Открыть
+#    http://localhost:6080/vnc.html
+```
+
+Проверка nginx
+
+```bash
+# Смотрим статус обоих сервисов
+docker compose ps
+
+# Логи nginx (увидим «Basic auth ON/OFF»)
+docker compose logs nginx
+
+# health-check изнутри
+docker compose exec nginx wget -qO- http://127.0.0.1/healthz
+# → ok
+
+# редирект
+curl -sI http://localhost:6080/ | head -n 1
+# → HTTP/1.1 302 Moved Temporarily
+
+# Basic Auth при включённых переменных
+curl -sI http://localhost:6080/vnc.html | head -n 1
+# → HTTP/1.1 401 Unauthorized
+curl -sI -u admin:s3cret http://localhost:6080/vnc.html | head -n 1
+# → HTTP/1.1 200 OK
+```
+
+X11-режим
+
+Файл docker-compose.x11.yml не меняется — там нет noVNC/nginx, окно рисуется напрямую на X-сервере хоста:
+
+```bash
+xhost +local:docker
+docker compose -f docker-compose.x11.yml up --build
+xhost -local:docker
+```
+
+Что изменилось по сравнению с предыдущей версией
+
+Пункт Было Стало
+Публикуемый порт inventory-builder: 6080 nginx: 6080 → :80, app-порт только внутренний
+Авторизация нет HTTP Basic Auth через .env
+Сжатие статики нет gzip в nginx
+WebSocket-таймауты по умолчанию proxy_read_timeout 7d
+Буферизация default proxy_buffering off
+/ зависело от websockify 302 на /vnc.html
+Health-check только app + nginx /healthz
+Ссылка для пользователя http://localhost:6080/vnc.html та же самая
